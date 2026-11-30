@@ -1,15 +1,43 @@
-// 入口工具的实测：真的拉起 civ6-mcp，按 DSH 的调用方式走一遍。
+// 入口工具的测试：用模拟 MCP 复现并发和异常，另保留真实后端的实测。
 // 运行：node --test tests/gateway.test.mjs
 // 需要本机有 civ6-mcp（默认 E:\Projects\civ6-mcp）和 uv；不需要游戏开着。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import { createGateway, describeTool, helpText, resolveCivMcpDir } from '../lib/index.js'
 
 const civMcpDir = resolveCivMcpDir('')
 const haveCivMcp = Boolean(civMcpDir) && existsSync(join(civMcpDir, 'pyproject.toml'))
+const fakeMcp = fileURLToPath(new URL('./fake-mcp.mjs', import.meta.url))
+const session = (id) => ({ agent: { session: { id } } })
+
+function fakeGateway(t, config = {}, { stalledHandshake = '', stalledMode = '', stalledTool = '', handshakeTimeoutMs } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-civ6-test-'))
+  const trace = join(dir, 'rpc.jsonl')
+  const gateway = createGateway(config, undefined, {
+    commandFor: () => ({ command: process.execPath, args: [fakeMcp, trace, stalledHandshake, stalledMode, stalledTool] }),
+    handshakeTimeoutMs,
+  })
+  t.after(() => {
+    gateway.dispose()
+    rmSync(trace, { force: true })
+    rmdirSync(dir)
+  })
+  const events = () => existsSync(trace) ? readFileSync(trace, 'utf8').split('\n').slice(0, -1).map(JSON.parse) : []
+  const waitFor = async (match) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (events().some(match)) return
+      await delay(10)
+    }
+    assert.fail('模拟 MCP 没有收到预期的消息')
+  }
+  return { gateway, events, waitFor, run: (action, exec, args) => gateway.tool.execute(args === undefined ? { action } : { action, args }, exec) }
+}
 
 test('没找到 civ6-mcp 时入口工具直接说明，不去拉进程', async () => {
   const { tool, client } = createGateway({ civMcpDir: 'Z:\\definitely\\not\\here' })
@@ -29,6 +57,194 @@ test('helpText / describeTool 不依赖进程', () => {
   assert.match(help, /# 模式说明/)
   assert.match(describeTool(tools, 'set_research'), /tech_or_civic/)
   assert.match(describeTool(tools, 'nope'), /没有叫/)
+})
+
+test('有会话 ID 且没读过 help 时，只在首次动作结果后提醒当前玩法', async (t) => {
+  const { run } = fakeGateway(t, { gatewayMode: 'advisor' })
+  const who = session('新会话')
+  const first = await run('get_game_overview', who)
+  assert.match(first, /^已执行 get_game_overview/)
+  assert.match(first, /\n\n（提醒：现在的玩法是“AI 当助理”。.*先调 \{"action":"help"\} 读一遍再继续。\）$/)
+  assert.doesNotMatch(await run('get_game_overview', who), /提醒：现在的玩法/)
+
+  const alreadyRead = session('读过 help')
+  const help = await run('help', alreadyRead)
+  assert.match(help, /模式：AI 当助理/)
+  assert.doesNotMatch(help, /提醒：现在的玩法/)
+  assert.doesNotMatch(await run('get_game_overview', alreadyRead), /提醒：现在的玩法/)
+  assert.doesNotMatch(await run('get_game_overview'), /提醒：现在的玩法/)
+})
+
+test('首次动作的报错、describe 和未知动作结果也附上玩法提醒', async (t) => {
+  const { run } = fakeGateway(t, { gatewayMode: 'coop' })
+  const reminder = /\n\n（提醒：现在的玩法是“一起玩”/
+  const error = await run('set_control', session('报错'), { who: 'player', reply: 'error' })
+  assert.match(error, /^失败：/)
+  assert.match(error, reminder)
+  const description = await run('describe', session('查看动作'), { name: 'end_turn' })
+  assert.match(description, /^# end_turn/)
+  assert.match(description, reminder)
+  const unknown = await run('nope', session('未知动作'))
+  assert.match(unknown, /^失败：没有叫“nope”的动作/)
+  assert.match(unknown, reminder)
+})
+
+test('握手期间换后端，旧动作不发送，旧 help 不返回规则，旧进程不能再启动', async (t) => {
+  const config = { gatewayMode: 'coop' }
+  const { gateway, run, waitFor, events } = fakeGateway(t, config, { stalledHandshake: 'tools/list', stalledMode: 'coop' })
+  const oldClient = gateway.client
+  const oldHelp = run('help', session('甲'))
+  const oldAction = run('end_turn', session('乙'))
+  await waitFor((event) => event.mode === 'coop' && event.method === 'tools/list')
+
+  config.gatewayMode = 'auto'
+  assert.match(await run('help', session('甲')), /测试规则：auto/)
+  const staleAction = await oldAction
+  assert.match(staleAction, /这一步（end_turn）没有执行.*先调 \{"action":"help"\}/)
+  assert.doesNotMatch(staleAction, /提醒：现在的玩法/)
+  const staleHelp = await oldHelp
+  assert.match(staleHelp, /先调 \{"action":"help"\}/)
+  assert.doesNotMatch(staleHelp, /测试规则：coop/)
+  await assert.rejects(oldClient.ensure(), { code: 'STALE' })
+  await assert.rejects(oldClient.request('tools/list'), { code: 'STALE' })
+  await assert.rejects(oldClient.callTool('end_turn'), { code: 'STALE' })
+  assert.equal(oldClient.running, false)
+  const oldEvents = events().filter((event) => event.mode === 'coop')
+  assert.equal(oldEvents.filter((event) => event.method === 'spawn').length, 1)
+  assert.doesNotMatch(JSON.stringify(oldEvents), /tools\/call/)
+
+  const activeClient = gateway.client
+  gateway.dispose()
+  await assert.rejects(activeClient.ensure(), { code: 'STALE' })
+  config.gatewayMode = 'advisor'
+  assert.match(await run('help'), /入口工具已关闭/)
+})
+
+test('每次启动都恢复操作权，只记住成功切换的结果', async (t) => {
+  const config = { gatewayMode: 'coop' }
+  const { gateway, run, events } = fakeGateway(t, config)
+  const who = session('同一个玩家')
+  const initialClient = gateway.client
+  assert.match(await run('end_turn', who), /已执行 end_turn/)
+  assert.match(await run('set_control', who, { who: ' PLAYER ' }), /已切换：玩家接管/)
+  assert.equal(gateway.client, initialClient)
+  assert.match(await run('set_control', who, { who: 'ai', reply: 'error' }), /失败/)
+  assert.match(await run('set_control', who, { who: 'ai', reply: 'rejected' }), /who 只能是/)
+  assert.match(await run('set_control', who, { who: 'other' }), /who 只能是/)
+
+  config.gatewayMode = 'auto'
+  await run('help', who)
+  const replacement = gateway.client
+  assert.notEqual(replacement, initialClient)
+  assert.match(await run('end_turn', who), /玩家已接管/)
+  assert.match(await run('quit', who), /进程退出了/)
+  assert.match(await run('end_turn', who), /玩家已接管/)
+  assert.equal(gateway.client, replacement)
+
+  assert.match(await run('set_control', who, { who: 'ai' }), /已切换：由你操作/)
+  assert.match(await run('quit', who), /进程退出了/)
+  assert.match(await run('end_turn', who), /已执行 end_turn/)
+  assert.deepEqual(events().filter((event) => event.method === 'spawn').map(({ control }) => control), ['ai', 'player', 'player', 'ai'])
+})
+
+test('发动作前现读设置，关闭时已发送的请求以失败结束', async (t) => {
+  let reads = 0
+  const config = { gatewayMode: { get: () => ++reads === 1 ? 'coop' : 'auto' } }
+  const { gateway, run, waitFor, events } = fakeGateway(t, config, { stalledTool: 'end_turn' })
+
+  assert.match(await run('end_turn', session('甲')), /没有执行.*先调 \{"action":"help"\}/)
+  assert.ok(events().every((event) => event.method !== 'tools/call'))
+  await run('help', session('甲'))
+  const pending = run('end_turn', session('甲'))
+  await waitFor((event) => event.mode === 'auto' && event.name === 'end_turn')
+  gateway.dispose()
+  assert.match(await pending, /失败：civ6-mcp 进程已关闭/)
+})
+
+test('help 握手超时提示重调 help，规则拦截仍有效，握手可再次尝试', async (t) => {
+  const config = { gatewayMode: 'auto' }
+  const { run, events } = fakeGateway(t, config, { stalledHandshake: 'initialize', stalledMode: 'coop', handshakeTimeoutMs: 400 })
+  const who = session('甲')
+  assert.match(await run('help', who), /测试规则：auto/)
+  config.gatewayMode = 'coop'
+  for (let i = 0; i < 2; i++) {
+    const failed = await run('help', who)
+    assert.match(failed, /启动或握手超时.*还没执行任何游戏操作/)
+    assert.match(failed, /检查后再调 \{"action":"help"\} 重试/)
+    assert.match(failed, /civ6-mcp 文件夹.*uv 能不能用/)
+    assert.doesNotMatch(failed, /操作可能还在进行|先用 get_game_overview/)
+    assert.match(await run('get_game_overview', who), /从“AI 自己玩”改成了“一起玩”.*没有执行/)
+  }
+  const firstAction = await run('get_game_overview', session('新会话'))
+  assert.match(firstAction, /启动或握手超时.*检查后再调 \{"action":"help"\} 重试/)
+  assert.doesNotMatch(firstAction, /提醒：现在的玩法/)
+  assert.equal(events().filter((event) => event.mode === 'coop' && event.method === 'spawn').length, 3)
+  assert.ok(events().every((event) => event.method !== 'tools/call'))
+})
+
+test('已发送的动作超时，有新规则待确认时先读 help', async (t) => {
+  const config = { gatewayMode: 'coop', toolTimeoutMinutes: 0.01 }
+  const { run, waitFor, events } = fakeGateway(t, config, { stalledTool: 'end_turn' })
+  const who = session('甲')
+  await run('help', who)
+  const unchanged = await run('end_turn', who)
+  assert.match(unchanged, /游戏里的操作可能还在进行.*先用 get_game_overview/)
+
+  const previousEvents = events().length
+  const pending = run('end_turn', who)
+  await waitFor((event, index) => index >= previousEvents && event.name === 'end_turn')
+  config.gatewayMode = 'auto'
+  const changed = await pending
+  assert.match(changed, /游戏里的操作可能还在进行.*先调 \{"action":"help"\}/)
+  assert.doesNotMatch(changed, /先用 get_game_overview/)
+  assert.match(await run('get_game_overview', who), /没有执行/)
+})
+
+test('会话各自确认规则，新会话可以直接调用，额外要求按去除首尾空白后的文字比较', async (t) => {
+  const config = { gatewayMode: 'coop', extraInstructions: '优先铺城' }
+  const { run, gateway } = fakeGateway(t, config)
+  const first = session('甲')
+  const second = session('乙')
+  await run('help', first)
+  await run('help', second)
+  const original = gateway.client
+  config.extraInstructions = '  优先铺城\n'
+  assert.match(await run('get_game_overview', first), /已执行/)
+  assert.equal(gateway.client, original)
+
+  config.gatewayMode = 'auto'
+  config.extraInstructions = '优先科技'
+  config.baseGame = false
+  const blocked = await run('end_turn', first)
+  assert.match(blocked, /从“一起玩”改成了“AI 自己玩”，还改了额外要求和原版规则设置/)
+  assert.match(await run('get_game_overview', session('新会话')), /已执行/)
+  assert.match(await run('help', first), /测试规则：auto \/ 优先科技/)
+  assert.match(await run('end_turn', session('甲')), /已执行/)
+  assert.match(await run('end_turn', second), /没有执行/)
+  await run('help', second)
+  assert.match(await run('end_turn', second), /已执行/)
+})
+
+test('会话记录超过 200 条时丢弃最旧的一条', async (t) => {
+  const config = { gatewayMode: 'coop' }
+  const { run } = fakeGateway(t, config)
+  for (let i = 0; i <= 200; i++) await run('help', session(String(i)))
+  config.gatewayMode = 'auto'
+  assert.match(await run('end_turn', session('200')), /没有执行/)
+  assert.match(await run('end_turn', session('0')), /已执行/)
+})
+
+test('没有会话 ID 时沿用共用规则拦截', async (t) => {
+  const config = { gatewayMode: 'coop' }
+  const { run } = fakeGateway(t, config)
+  await run('help', {})
+  await run('help', session('有会话 ID'))
+  config.gatewayMode = 'auto'
+  assert.match(await run('get_game_overview', { callId: '一次调用的 ID' }), /从“一起玩”改成了“AI 自己玩”.*没有执行/)
+  await run('help', session('有会话 ID'))
+  assert.match(await run('get_game_overview'), /没有执行/)
+  await run('help', {})
+  assert.match(await run('get_game_overview'), /已执行/)
 })
 
 test('真实拉起 civ6-mcp：help、describe、调用、未知动作', { skip: !haveCivMcp && `没找到 civ6-mcp：${civMcpDir}`, timeout: 180_000 }, async () => {
@@ -95,6 +311,55 @@ test('设置页改了玩法，下一次动作就换 civ6-mcp，并先让 AI 重�
     // 重读规则后正常执行
     const units = await tool.execute({ action: 'get_units' }, {})
     assert.doesNotMatch(units, /没有执行/)
+  } finally {
+    gateway.dispose()
+  }
+})
+
+test('设置页改了额外要求或原版规则，下一次动作先让 AI 重读规则', { skip: !haveCivMcp && `没找到 civ6-mcp：${civMcpDir}`, timeout: 180_000 }, async () => {
+  let mode = 'coop'
+  let extraInstructions = ''
+  let baseGame = true
+  let toolTimeoutMinutes = 2
+  const gateway = createGateway({
+    civMcpDir,
+    gatewayMode: { get: () => mode },
+    extraInstructions: { get: () => extraInstructions },
+    baseGame: { get: () => baseGame },
+    toolTimeoutMinutes: { get: () => toolTimeoutMinutes },
+  })
+  const { tool } = gateway
+  try {
+    assert.match(await tool.execute({ action: 'help' }, {}), /模式：一起玩/)
+
+    extraInstructions = '优先走科技胜利。'
+    const extraBlocked = await tool.execute({ action: 'get_units' }, {})
+    assert.match(extraBlocked, /改了额外要求/)
+    assert.match(extraBlocked, /没有执行/)
+    assert.match(await tool.execute({ action: 'help' }, {}), /优先走科技胜利/)
+    // 用接管开关确认动作执行成功，不需要游戏开着
+    assert.match(await tool.execute({ action: 'set_control', args: { who: 'player' } }, {}), /已切换：玩家接管/)
+
+    toolTimeoutMinutes = 3
+    assert.match(await tool.execute({ action: 'set_control', args: { who: 'ai' } }, {}), /已切换：由你操作/)
+
+    baseGame = false
+    const baseBlocked = await tool.execute({ action: 'get_units' }, {})
+    assert.match(baseBlocked, /改了原版规则/)
+    assert.match(baseBlocked, /没有执行/)
+
+    extraInstructions = '优先走文化胜利。'
+    const bothBlocked = await tool.execute({ action: 'get_units' }, {})
+    assert.match(bothBlocked, /改了额外要求和原版规则设置/)
+
+    mode = 'advisor'
+    baseGame = true
+    const modeAndRulesBlocked = await tool.execute({ action: 'get_units' }, {})
+    assert.match(modeAndRulesBlocked, /把玩法从“一起玩”改成了“AI 当助理”，还改了额外要求/)
+
+    mode = 'coop'
+    extraInstructions = '优先走科技胜利。'
+    assert.match(await tool.execute({ action: 'set_control', args: { who: 'player' } }, {}), /已切换：玩家接管/)
   } finally {
     gateway.dispose()
   }

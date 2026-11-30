@@ -4,14 +4,14 @@
 // dsh.client + exports["./client"]），在插件页的 plugins.row.config 插槽里登记一张卡片，
 // 名字旁边才会出现“配置 ›”。卡片读写的是 DSH 交给它的 form（这一行的设置命名空间）。
 //
-// 字段直接从 lib/index.js 的 Config 读出来（类型、范围、说明），这里只补短标题和分组，
-// 所以 Config 加了字段忘记重新生成时，tests/DshPlugin/client.test.mjs 会报错。
+// 字段的类型、范围、说明和生效时间从 lib/index.js 读出来，这里只补短标题和分组，
+// 所以改了配置忘记重新生成时，tests/client.test.mjs 会报错。
 //
 // 用法：node tools/build-client.mjs
 
 import { writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { Config, name as packageName } from '../lib/index.js'
+import { APPLIES, Config, name as packageName } from '../lib/index.js'
 
 /** 卡片上的短标题和分组。 */
 const LABELS = {
@@ -43,6 +43,8 @@ export function buildFields() {
   return Object.entries(dict).map(([key, schema]) => {
     const label = LABELS[key]
     if (!label) throw new Error(`Config.${key} 没有短标题：在 tools/build-client.mjs 的 LABELS 里补上`)
+    const applies = APPLIES[key]
+    if (!applies) throw new Error(`Config.${key} 没有生效时间：在 lib/index.js 的 APPLIES 里补上`)
     const meta = schema.meta ?? {}
     const kind = schema.type === 'boolean' ? 'boolean'
       : schema.type === 'number' ? 'number'
@@ -52,6 +54,7 @@ export function buildFields() {
       key,
       group: label[0],
       label: label[1],
+      applies,
       kind,
       ...meta.min !== undefined ? { min: meta.min } : {},
       ...meta.max !== undefined ? { max: meta.max } : {},
@@ -61,12 +64,26 @@ export function buildFields() {
   })
 }
 
+export function savedMessage(fields) {
+  const labels = (applies) => fields.filter((f) => f.applies === applies).map((f) => f.label).join('、')
+  const restart = labels('restart')
+  const preset = labels('preset')
+  if (!restart && !preset) return '已保存，马上生效，不用重启。'
+
+  const parts = []
+  if (restart) parts.push(`重启 DSH 后生效：${restart}`)
+  if (preset) parts.push(`重启 DSH 并新建会话后生效：${preset}`)
+  if (fields.some((f) => f.applies === 'live')) parts.push('其余的已经生效')
+  return `已保存。${parts.join('；')}。`
+}
+
 export function buildClient() {
   const fields = buildFields()
   return TEMPLATE
     .replaceAll('__PACKAGE__', JSON.stringify(packageName))
     .replace('__FIELDS__', JSON.stringify(fields, null, 2).replaceAll('\n', '\n\t\t'))
     .replace('__GROUPS__', JSON.stringify(GROUPS))
+    .replace('__SAVED_MESSAGE__', () => savedMessage.toString())
 }
 
 const TEMPLATE = `// 由 tools/build-client.mjs 生成，不要手改：改 lib/index.js 的 Config 或生成脚本后重新运行它。
@@ -82,6 +99,8 @@ window.__ModuleLoader__.load({
 \t\tconst ROW_KEY = PACKAGE + "#" + PACKAGE;
 \t\tconst GROUPS = __GROUPS__;
 \t\tconst FIELDS = __FIELDS__;
+
+\t\t__SAVED_MESSAGE__
 
 \t\tconst box = { border: "1px solid rgba(128,128,128,.35)", borderRadius: 8, padding: "12px 16px", marginBottom: 16 };
 \t\tconst input = { font: "inherit", color: "inherit", background: "transparent", border: "1px solid rgba(128,128,128,.45)", borderRadius: 6, padding: "4px 8px" };
@@ -111,7 +130,7 @@ window.__ModuleLoader__.load({
 \t\t\t}
 \t\t\tif (field.kind === "select") {
 \t\t\t\treturn h("select", { disabled, value: value === undefined || value === null ? "" : value, style: input, onChange: (e) => onChange(e.target.value) },
-\t\t\t\t\tfield.options.map((o) => h("option", { key: o.value, value: o.value }, o.label)));
+\t\t\t\t\tfield.options.map((o) => h("option", { key: o.value, value: o.value, style: { color: "#1f2328", background: "#ffffff" } }, o.label)));
 \t\t\t}
 \t\t\tif (field.kind === "textarea") {
 \t\t\t\tconst text = typeof value === "string" ? value : "";
@@ -148,7 +167,7 @@ window.__ModuleLoader__.load({
 \t\t\t\tsetCleared({});
 \t\t\t}, [revision]);
 
-\t\t\tif (props.view === "summary") return "三个文明6 会话预设、入口工具、额外要求和连接设置";
+\t\t\tif (props.view === "summary") return "玩法、额外要求、连接设置和可选的会话预设";
 \t\t\tif (!form) return h("p", { style: hint }, "DSH 还没把这个插件的设置交给页面：确认插件在运行，或者重启一次 DSH。");
 \t\t\tif (state.status === "loading") return h("p", { style: hint }, "正在读取设置…");
 \t\t\tif (state.status !== "ready" || !state.value) return h("p", { style: hint }, "这个插件的设置现在读不到（DSH 没有对这个页面开放它）。");
@@ -165,7 +184,7 @@ window.__ModuleLoader__.load({
 \t\t\t\tsetMessage(null);
 \t\t\t\ttry {
 \t\t\t\t\tconst ok = await form.mutate(ops, state.revision);
-\t\t\t\t\tsetMessage(ok ? "已保存。重启 DSH 并新建会话后生效。" : "DSH 没有接受这次修改，已重新读取当前设置。");
+\t\t\t\t\tsetMessage(ok ? savedMessage(changed) : "DSH 没有接受这次修改，已重新读取当前设置。");
 \t\t\t\t\tif (ok) {
 \t\t\t\t\t\tsetDraft({});
 \t\t\t\t\t\tsetCleared({});
