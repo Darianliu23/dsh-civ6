@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { createGateway, describeTool, helpText, resolveCivMcpDir } from '../lib/index.js'
+import { createGateway, describeTool, helpText, MODES, resolveCivMcpDir } from '../lib/index.js'
 
 const civMcpDir = resolveCivMcpDir('')
 const haveCivMcp = Boolean(civMcpDir) && existsSync(join(civMcpDir, 'pyproject.toml'))
@@ -57,6 +57,33 @@ test('helpText / describeTool 不依赖进程', () => {
   assert.match(help, /# 模式说明/)
   assert.match(describeTool(tools, 'set_research'), /tech_or_civic/)
   assert.match(describeTool(tools, 'nope'), /没有叫/)
+})
+
+test('热座玩法走入口工具，切换座位会换后端并要求重读规则', async (t) => {
+  const config = { gatewayMode: 'coop', toolTimeoutMinutes: 1 }
+  const { run, events } = fakeGateway(t, config)
+  const who = session('热座')
+  assert.deepEqual(MODES.map(({ mode }) => mode), ['auto', 'advisor', 'coop'])
+  await run('help', who)
+  config.gatewayMode = 'versus'
+  assert.match(await run('end_turn', who), /改成了“和 AI 对战（热座）”.*先调.*help/)
+  const help = await run('help', who)
+  assert.match(help, /模式：和 AI 对战（热座）/)
+  assert.match(help, /wait_for_my_turn/)
+  assert.doesNotMatch(help, /set_control/)
+  assert.match(await run('wait_for_my_turn', who), /已执行 wait_for_my_turn/)
+  assert.equal(events().find((event) => event.name === 'wait_for_my_turn').args.timeout_seconds, 55)
+
+  config.hotseatName = { get: () => '  文明对手  ' }
+  assert.match(await run('get_game_overview', who), /改了热座里 AI 的名字.*先调.*help/)
+  await run('help', who)
+  config.toolTimeoutMinutes = 40
+  await run('wait_for_my_turn', who, { timeout_seconds: 2000 })
+  assert.deepEqual(
+    events().filter(({ method, mode }) => method === 'spawn' && mode === 'versus').map(({ hotseatName }) => hotseatName),
+    ['AI', '文明对手'],
+  )
+  assert.equal(events().findLast((event) => event.name === 'wait_for_my_turn').args.timeout_seconds, 1800)
 })
 
 test('有会话 ID 且没读过 help 时，只在首次动作结果后提醒当前玩法', async (t) => {

@@ -16,6 +16,16 @@ test('每个设置项都有明确的生效时间', () => {
   }
 })
 
+test('玩法下拉和设置卡片支持热座对战', () => {
+  const fields = Object.fromEntries(buildFields().map((field) => [field.key, field]))
+  assert.ok(fields.gatewayMode.options.some(({ value, label }) => value === 'versus' && label === '和 AI 对战（热座）'))
+  assert.match(fields.gatewayMode.description, /多人游戏 → 热座.*不设密码/)
+  assert.equal(fields.hotseatName.label, '热座里 AI 的名字')
+  assert.equal(fields.hotseatName.kind, 'string')
+  assert.equal(fields.hotseatName.applies, 'live')
+  assert.equal(savedMessage([fields.hotseatName]), '已保存，马上生效，不用重启。')
+})
+
 test('保存提示按改动的设置项和生效时间分组', () => {
   const fields = Object.fromEntries(buildFields().map((field) => [field.key, field]))
   const message = (...keys) => savedMessage(keys.map((key) => fields[key]))
