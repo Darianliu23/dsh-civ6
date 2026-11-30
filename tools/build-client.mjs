@@ -16,6 +16,7 @@ import { APPLIES, Config, name as packageName } from '../lib/index.js'
 /** 卡片上的短标题和分组。 */
 const LABELS = {
   gatewayMode: ['play', '玩法'],
+  spVersusPlayerId: ['play', '单机对战里 AI 的文明编号'],
   hotseatName: ['play', '热座里 AI 的名字'],
   extraInstructions: ['play', '额外要求'],
   baseGame: ['play', '原版规则（没有资料片）'],

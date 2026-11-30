@@ -86,6 +86,33 @@ test('热座玩法走入口工具，切换座位会换后端并要求重读规�
   assert.equal(events().findLast((event) => event.name === 'wait_for_my_turn').args.timeout_seconds, 1800)
 })
 
+test('单机对战玩法走入口工具，修改 AI 文明编号会换后端并要求重读规则', async (t) => {
+  const config = { gatewayMode: 'coop', toolTimeoutMinutes: 1 }
+  const { run, events } = fakeGateway(t, config)
+  const who = session('单机对战')
+  await run('help', who)
+  config.gatewayMode = 'spversus'
+  assert.match(await run('end_turn', who), /改成了“和 AI 对战（单机）”.*先调.*help/)
+  const help = await run('help', who)
+  assert.match(help, /模式：和 AI 对战（单机）/)
+  assert.match(help, /wait_for_my_turn/)
+  assert.match(help, /左上角和顶栏会显示 AI 的数据/)
+  assert.match(help, /自动存档/)
+  assert.match(help, /第一次开局时，先让 AI 调用 wait_for_my_turn/)
+  assert.match(help, /会由游戏自己的 AI 答复，不经过你/)
+  assert.doesNotMatch(help, /set_control/)
+  assert.match(await run('wait_for_my_turn', who), /已执行 wait_for_my_turn/)
+  assert.equal(events().find((event) => event.name === 'wait_for_my_turn').args.timeout_seconds, 55)
+
+  config.spVersusPlayerId = { get: () => 3 }
+  assert.match(await run('get_game_overview', who), /改了单机对战里 AI 的文明编号.*先调.*help/)
+  await run('help', who)
+  assert.deepEqual(
+    events().filter(({ method, mode }) => method === 'spawn' && mode === 'spversus').map(({ aiPlayerId }) => aiPlayerId),
+    ['1', '3'],
+  )
+})
+
 test('有会话 ID 且没读过 help 时，只在首次动作结果后提醒当前玩法', async (t) => {
   const { run } = fakeGateway(t, { gatewayMode: 'advisor' })
   const who = session('新会话')

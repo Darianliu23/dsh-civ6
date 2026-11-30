@@ -6,9 +6,14 @@ const [trace, stalledHandshake, stalledMode, stalledTool] = process.argv.slice(2
 const mode = process.env.CIV_MCP_MODE
 let control = process.env.CIV_MCP_CONTROL
 const record = (event) => appendFileSync(trace, JSON.stringify({ mode, ...event }) + '\n')
-record({ method: 'spawn', control, hotseatName: process.env.CIV_MCP_HOTSEAT_NAME })
+record({
+  method: 'spawn',
+  control,
+  hotseatName: process.env.CIV_MCP_HOTSEAT_NAME,
+  aiPlayerId: process.env.CIV_MCP_AI_PLAYER_ID,
+})
 
-const tools = ['get_game_overview', 'end_turn', mode === 'versus' ? 'wait_for_my_turn' : 'set_control', 'quit']
+const tools = ['get_game_overview', 'end_turn', (mode === 'versus' || mode === 'spversus') ? 'wait_for_my_turn' : 'set_control', 'quit']
   .map((name) => ({ name }))
 const textResult = (text, isError = false) => ({ content: [{ type: 'text', text }], isError })
 const input = createInterface({ input: process.stdin })
