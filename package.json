@@ -1,7 +1,7 @@
 {
   "name": "dsh-civ6",
-  "version": "0.2.1",
-  "description": "让 AI 在 DSH 的任意会话里陪你玩《文明6》，用 DSH 自己的模型和额度，不用另配 API Key。四种玩法（一起玩、AI 当助理、AI 自己玩、和 AI 对战〔热座〕）在插件设置里切换，保存后马上生效。需要本机装好 Darianliu23/civ6-mcp（base-game-compat 分支），并在游戏里打开 Tuner。",
+  "version": "0.3.0",
+  "description": "让 AI 在 DSH 的任意会话里陪你玩《文明6》，用 DSH 自己的模型和额度，不用另配 API Key。四种玩法（一起玩、AI 当助理、AI 自己玩、和 AI 对战〔单机〕）在插件设置里切换，保存后马上生效。需要本机装好 Darianliu23/civ6-mcp（base-game-compat 分支），并在游戏里打开 Tuner。",
   "license": "MIT",
   "author": "Darian (https://github.com/Darianliu23)",
   "repository": {
