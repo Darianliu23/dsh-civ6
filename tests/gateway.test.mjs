@@ -59,6 +59,13 @@ test('helpText / describeTool 不依赖进程', () => {
   assert.match(describeTool(tools, 'nope'), /没有叫/)
 })
 
+test('单机对战和热座的 help 都提醒 run_code 的 timeoutMs', () => {
+  for (const mode of ['spversus', 'versus']) {
+    const help = helpText('# 模式说明', [], mode)
+    assert.match(help, /如果在 run_code 里调用 wait_for_my_turn，把 run_code 的 timeoutMs 设成 600000（10 分钟）左右，否则默认 2 分钟就会被打断。/)
+  }
+})
+
 test('热座玩法走入口工具，切换座位会换后端并要求重读规则', async (t) => {
   const config = { gatewayMode: 'coop', toolTimeoutMinutes: 1 }
   const { run, events } = fakeGateway(t, config)

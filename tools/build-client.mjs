@@ -42,28 +42,33 @@ const GROUPS = [
 export function buildFields() {
   const dict = Config?.dict
   if (!dict) throw new Error('lib/index.js 的 Config 不是 schemastery 对象（没装 @deepseek-ai/schemastery？）')
-  return Object.entries(dict).map(([key, schema]) => {
-    const label = LABELS[key]
-    if (!label) throw new Error(`Config.${key} 没有短标题：在 tools/build-client.mjs 的 LABELS 里补上`)
-    const applies = APPLIES[key]
-    if (!applies) throw new Error(`Config.${key} 没有生效时间：在 lib/index.js 的 APPLIES 里补上`)
-    const meta = schema.meta ?? {}
-    const kind = schema.type === 'boolean' ? 'boolean'
-      : schema.type === 'number' ? 'number'
-      : schema.type === 'union' ? 'select'
-      : meta.role === 'textarea' ? 'textarea' : 'string'
-    return {
-      key,
-      group: label[0],
-      label: label[1],
-      applies,
-      kind,
-      ...meta.min !== undefined ? { min: meta.min } : {},
-      ...meta.max !== undefined ? { max: meta.max } : {},
-      ...kind === 'select' ? { options: schema.list.map((o) => ({ value: o.value, label: o.meta?.description ?? o.value })) } : {},
-      description: String(meta.description ?? ''),
-    }
-  })
+  // 标了 hidden() 的字段和选项仍保留在 Config 里兼容老配置，但不出现在设置页
+  return Object.entries(dict)
+    .filter(([, schema]) => !schema.meta?.hidden)
+    .map(([key, schema]) => {
+      const label = LABELS[key]
+      if (!label) throw new Error(`Config.${key} 没有短标题：在 tools/build-client.mjs 的 LABELS 里补上`)
+      const applies = APPLIES[key]
+      if (!applies) throw new Error(`Config.${key} 没有生效时间：在 lib/index.js 的 APPLIES 里补上`)
+      const meta = schema.meta ?? {}
+      const kind = schema.type === 'boolean' ? 'boolean'
+        : schema.type === 'number' ? 'number'
+        : schema.type === 'union' ? 'select'
+        : meta.role === 'textarea' ? 'textarea' : 'string'
+      return {
+        key,
+        group: label[0],
+        label: label[1],
+        applies,
+        kind,
+        ...meta.min !== undefined ? { min: meta.min } : {},
+        ...meta.max !== undefined ? { max: meta.max } : {},
+        ...kind === 'select'
+          ? { options: schema.list.filter((o) => !o.meta?.hidden).map((o) => ({ value: o.value, label: o.meta?.description ?? o.value })) }
+          : {},
+        description: String(meta.description ?? ''),
+      }
+    })
 }
 
 export function savedMessage(fields) {
