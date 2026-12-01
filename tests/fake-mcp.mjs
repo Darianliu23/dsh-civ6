@@ -13,7 +13,7 @@ record({
   aiPlayerId: process.env.CIV_MCP_AI_PLAYER_ID,
 })
 
-const tools = ['get_game_overview', 'end_turn', (mode === 'versus' || mode === 'spversus') ? 'wait_for_my_turn' : 'set_control', 'quit']
+const tools = ['get_game_overview', 'unit_action', 'set_city_production', 'end_turn', (mode === 'versus' || mode === 'spversus') ? 'wait_for_my_turn' : 'set_control', 'quit']
   .map((name) => ({ name }))
 const textResult = (text, isError = false) => ({ content: [{ type: 'text', text }], isError })
 const input = createInterface({ input: process.stdin })
@@ -27,10 +27,12 @@ input.on('line', (line) => {
   } else if (method === 'tools/list') {
     result = { tools }
   } else if (method === 'tools/call') {
-    const { name, arguments: args } = params
-    if (name === stalledTool) return
+    const { name, arguments: args = {} } = params
+    if (name === stalledTool || args.stall) return
     if (name === 'quit') process.exit(3)
-    if (name === 'set_control') {
+    if (args.replyText !== undefined) {
+      result = textResult(String(args.replyText), Boolean(args.replyError))
+    } else if (name === 'set_control') {
       const who = args.who?.trim().toLowerCase()
       const success = who === 'player' ? '已切换：玩家接管。' : '已切换：由你操作。'
       if (args.reply === 'error') result = textResult(success, true)

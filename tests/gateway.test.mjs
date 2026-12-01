@@ -301,6 +301,207 @@ test('没有会话 ID 时沿用共用规则拦截', async (t) => {
   assert.match(await run('get_game_overview'), /已执行/)
 })
 
+test('batch 正常三步按顺序执行，参数用 key=value 展示，MOVING_TO 不算失败', async (t) => {
+  const { gateway, run, events } = fakeGateway(t, { gatewayMode: 'coop' })
+  const who = session('批量正常')
+  await run('help', who)
+  assert.match(gateway.tool.description, /"action":"batch"/)
+  const help = await run('help', who)
+  assert.match(help, /## 批量执行/)
+  assert.match(help, /最多 20 步/)
+  assert.match(help, /set_control/)
+
+  const out = await run('batch', who, {
+    steps: [
+      { action: 'unit_action', args: { unit_id: 131073, action: 'move', target_x: 38, target_y: 20, replyText: 'MOVING_TO|38,20|partial' } },
+      { action: 'unit_action', args: { unit_id: 131073, action: 'improve', improvement: 'IMPROVEMENT_FARM', replyText: 'IMPROVING|FARM' } },
+      { action: 'set_city_production', args: { city_id: 65536, item_type: 'UNIT', item_name: 'UNIT_BUILDER', replyText: 'PRODUCING|BUILDER' } },
+    ],
+  })
+  const lines = out.split('\n')
+  assert.equal(lines[0], '批量执行：共 3 步，完成 3 步。')
+  assert.match(lines[1], /^\[1\] unit_action unit_id=131073 action=move target_x=38 target_y=20/)
+  assert.equal(lines[2], 'MOVING_TO|38,20|partial')
+  assert.match(lines[3], /^\[2\] unit_action unit_id=131073 action=improve improvement=IMPROVEMENT_FARM/)
+  assert.equal(lines[4], 'IMPROVING|FARM')
+  assert.match(lines[5], /^\[3\] set_city_production city_id=65536 item_type=UNIT item_name=UNIT_BUILDER/)
+  assert.equal(lines[6], 'PRODUCING|BUILDER')
+
+  const calls = events().filter((e) => e.method === 'tools/call')
+  assert.deepEqual(calls.map((c) => c.name), ['unit_action', 'unit_action', 'set_city_production'])
+  assert.equal(calls[0].args.action, 'move')
+  assert.equal(calls[1].args.action, 'improve')
+  assert.equal(calls[2].args.item_name, 'UNIT_BUILDER')
+})
+
+test('batch 遇到 Error、isError 或拒绝提示即停，后续步骤不发给后端', async (t) => {
+  const { run, events } = fakeGateway(t, { gatewayMode: 'coop' })
+  const who = session('批量失败')
+  await run('help', who)
+
+  // 1) 第 2 步返回 Error: ...
+  const errOut = await run('batch', who, {
+    steps: [
+      { action: 'get_game_overview', args: { replyText: 'OK|TURN1' } },
+      { action: 'unit_action', args: { unit_id: 1, action: 'move', replyText: 'Error: target tile blocked' } },
+      { action: 'set_city_production', args: { city_id: 2, item_name: 'UNIT_SCOUT' } },
+    ],
+  })
+  assert.match(errOut, /^批量执行：共 3 步，第 2 步失败，后面 1 步没有执行。/)
+  assert.match(errOut, /\[1\] get_game_overview[\s\S]*OK\|TURN1/)
+  assert.match(errOut, /\[2\] unit_action unit_id=1 action=move[\s\S]*Error: target tile blocked/)
+  assert.match(errOut, /未执行：\n\[3\] set_city_production city_id=2 item_name=UNIT_SCOUT$/)
+  assert.deepEqual(events().filter((e) => e.method === 'tools/call').map((c) => c.name), ['get_game_overview', 'unit_action'])
+
+  // 2) isError 为真
+  const beforeIsError = events().length
+  const isErrOut = await run('batch', who, {
+    steps: [
+      { action: 'unit_action', args: { unit_id: 10, replyText: '游戏内部异常', replyError: true } },
+      { action: 'get_game_overview' },
+    ],
+  })
+  assert.match(isErrOut, /^批量执行：共 2 步，第 1 步失败，后面 1 步没有执行。/)
+  assert.match(isErrOut, /失败：游戏内部异常/)
+  assert.match(isErrOut, /未执行：\n\[2\] get_game_overview/)
+  assert.equal(events().slice(beforeIsError).filter((e) => e.method === 'tools/call').length, 1)
+
+  // 3) 拒绝提示“现在轮到玩家”
+  const beforeReject = events().length
+  const rejectOut = await run('batch', who, {
+    steps: [
+      { action: 'get_game_overview', args: { replyText: 'OK' } },
+      { action: 'unit_action', args: { unit_id: 20, replyText: '现在轮到玩家操作，不能替玩家行动。' } },
+      { action: 'set_city_production', args: { city_id: 30 } },
+    ],
+  })
+  assert.match(rejectOut, /^批量执行：共 3 步，第 2 步失败，后面 1 步没有执行。/)
+  assert.match(rejectOut, /现在轮到玩家操作/)
+  assert.match(rejectOut, /未执行：\n\[3\] set_city_production city_id=30/)
+  assert.equal(events().slice(beforeReject).filter((e) => e.method === 'tools/call').length, 2)
+})
+
+test('batch 参数非法、超限、含禁用动作或未知动作时整批不执行', async (t) => {
+  const { run, events } = fakeGateway(t, { gatewayMode: 'coop' })
+  const who = session('批量校验')
+  await run('help', who)
+
+  const cases = [
+    [{ steps: 'not-array' }, /非空数组/],
+    [{ steps: [] }, /非空数组/],
+    [{ steps: Array.from({ length: 21 }, () => ({ action: 'get_game_overview' })) }, /最多 20 步/],
+    [{ steps: [{ action: 'get_game_overview' }, { action: 'end_turn' }] }, /第 2 步.*end_turn.*不能放进 batch/],
+    [{ steps: [{ action: 'batch', args: { steps: [] } }] }, /第 1 步.*batch.*不能放进 batch/],
+    [{ steps: [{ action: 'help' }] }, /第 1 步.*help.*不能放进 batch/],
+    [{ steps: [{ action: 'describe', args: { name: 'get_game_overview' } }] }, /第 1 步.*describe.*不能放进 batch/],
+    [{ steps: [{ action: 'wait_for_my_turn' }] }, /第 1 步.*wait_for_my_turn.*不能放进 batch/],
+    [{ steps: [{ action: 'set_control', args: { who: 'player' } }] }, /第 1 步.*set_control.*不能放进 batch/],
+    [{ steps: [{ action: 'get_game_overview' }, { action: 'no_such_tool' }] }, /第 2 步没有叫“no_such_tool”的动作/],
+    [{ steps: [{ action: 123 }] }, /第 1 步缺少有效的 action/],
+    [{ steps: [{ action: 'get_game_overview', args: [1, 2] }] }, /第 1 步.*args 必须是对象/],
+  ]
+
+  for (const [batchArgs, pattern] of cases) {
+    const out = await run('batch', who, batchArgs)
+    assert.match(out, pattern)
+  }
+  assert.equal(events().filter((e) => e.method === 'tools/call').length, 0)
+})
+
+test('batch 遇规则变更整批不执行；会话首次调用玩法提醒只出现一次', async (t) => {
+  const config = { gatewayMode: 'coop' }
+  const { run, events } = fakeGateway(t, config)
+  const fresh = session('批量新会话')
+
+  const first = await run('batch', fresh, {
+    steps: [
+      { action: 'get_game_overview', args: { replyText: 'STEP1' } },
+      { action: 'unit_action', args: { unit_id: 1, replyText: 'STEP2' } },
+    ],
+  })
+  assert.match(first, /^批量执行：共 2 步，完成 2 步。/)
+  const reminders = first.match(/提醒：现在的玩法是“一起玩”/g) ?? []
+  assert.equal(reminders.length, 1)
+
+  const second = await run('batch', fresh, {
+    steps: [{ action: 'get_game_overview', args: { replyText: 'STEP3' } }],
+  })
+  assert.doesNotMatch(second, /提醒：现在的玩法/)
+
+  const callsBeforeChange = events().filter((e) => e.method === 'tools/call').length
+  config.gatewayMode = 'auto'
+  const blocked = await run('batch', fresh, {
+    steps: [{ action: 'get_game_overview' }],
+  })
+  assert.match(blocked, /从“一起玩”改成了“AI 自己玩”.*没有执行.*先调 \{"action":"help"\}/)
+  assert.equal(events().filter((e) => e.method === 'tools/call').length, callsBeforeChange)
+})
+
+test('batch 执行期间超时或取消时停下并保留已执行部分', async (t) => {
+  const config = { gatewayMode: 'coop', toolTimeoutMinutes: 0.005 }
+  const { run, waitFor, events } = fakeGateway(t, config)
+  const who = session('批量中断')
+  await run('help', who)
+
+  // 第 2 步超时
+  const timedOut = await run('batch', who, {
+    steps: [
+      { action: 'get_game_overview', args: { replyText: 'DONE_1' } },
+      { action: 'unit_action', args: { unit_id: 9, stall: true } },
+      { action: 'set_city_production', args: { city_id: 8 } },
+    ],
+  })
+  assert.match(timedOut, /^批量执行：共 3 步，第 2 步超时，已放弃等待（游戏里的操作可能还在进行），后面 1 步没有执行。/)
+  assert.match(timedOut, /DONE_1/)
+  assert.match(timedOut, /未执行：\n\[3\] set_city_production city_id=8/)
+  assert.deepEqual(events().filter((e) => e.method === 'tools/call').map((c) => c.name), ['get_game_overview', 'unit_action'])
+
+  // 第 2 步执行期间取消
+  config.toolTimeoutMinutes = 5
+  const ac = new AbortController()
+  const beforeAbort = events().length
+  const pending = run('batch', { ...who, signal: ac.signal }, {
+    steps: [
+      { action: 'get_game_overview', args: { replyText: 'DONE_BEFORE_ABORT' } },
+      { action: 'unit_action', args: { unit_id: 11, stall: true } },
+      { action: 'set_city_production', args: { city_id: 12 } },
+    ],
+  })
+  await waitFor((e, idx) => idx >= beforeAbort && e.name === 'unit_action')
+  ac.abort()
+  const aborted = await pending
+  assert.match(aborted, /^批量执行：共 3 步，已完成 1 步，已取消，后面 2 步没有执行。/)
+  assert.match(aborted, /DONE_BEFORE_ABORT/)
+  assert.match(aborted, /未执行：\n\[2\] unit_action unit_id=11 stall=true\n\[3\] set_city_production city_id=12/)
+})
+
+test('batch 执行期间设置改变时，已完成部分保留、后续步骤不执行并提示重读 help', async (t) => {
+  let step1Done = false
+  const config = { gatewayMode: { get: () => (step1Done ? 'auto' : 'coop') } }
+  const { run, events } = fakeGateway(t, config)
+  const who = session('批量切设置')
+  await run('help', who)
+  // 第 1 步发出后会写进 trace；我们在第 2 步发送前切换设置
+  const modeGetter = config.gatewayMode
+  config.gatewayMode = {
+    get: () => {
+      if (events().some((e) => e.method === 'tools/call' && e.name === 'get_game_overview')) step1Done = true
+      return modeGetter.get()
+    },
+  }
+  const out = await run('batch', who, {
+    steps: [
+      { action: 'get_game_overview', args: { replyText: 'STEP1_OK' } },
+      { action: 'unit_action', args: { unit_id: 77, action: 'move' } },
+      { action: 'set_city_production', args: { city_id: 88 } },
+    ],
+  })
+  assert.match(out, /^批量执行：共 3 步，已完成 1 步，玩家刚在设置里把玩法从“一起玩”改成了“AI 自己玩”，后面 2 步没有执行。先调 \{"action":"help"\}/)
+  assert.match(out, /STEP1_OK/)
+  assert.match(out, /未执行：\n\[2\] unit_action unit_id=77 action=move\n\[3\] set_city_production city_id=88/)
+  assert.deepEqual(events().filter((e) => e.method === 'tools/call').map((c) => c.name), ['get_game_overview'])
+})
+
 test('真实拉起 civ6-mcp：help、describe、调用、未知动作', { skip: !haveCivMcp && `没找到 civ6-mcp：${civMcpDir}`, timeout: 180_000 }, async () => {
   const { tool, client } = createGateway({ civMcpDir, gatewayMode: 'coop', toolTimeoutMinutes: 2 })
   try {
